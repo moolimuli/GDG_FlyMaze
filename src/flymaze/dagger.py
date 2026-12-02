@@ -32,7 +32,7 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from flymaze.env import FlyMazeEnv
 from flymaze.multitask import _fit_behavior_policy, public_to_symmetric_action
 from flymaze.ppo import SB3AgentAdapter, SymmetricPPOActionWrapper
-from flymaze.relative_odor_agent import RelativeOdorRuleAgent
+from flymaze.relative_odor_agent import RelativeOdorRuleAgent, SmoothRelativeOdorAgent
 
 ODOR_FLOOR = 1e-6
 ODOR_INDICES = (3, 4)
@@ -54,6 +54,34 @@ class LogOdorExtractor(BaseFeaturesExtractor):
             odor = torch.clamp(observations[:, index], min=0.0)
             features[:, index] = torch.log10(odor + ODOR_FLOOR) / 6.0
         return features
+
+
+class RelativeOdorExtractor(BaseFeaturesExtractor):
+    """Inside the brain only: append the left/right odor ratio as two extra features.
+
+    Raw odor values are tiny (often ~1e-3) and the left/right gap is ~1e-5, which a
+    small network cannot see. The relative difference (L - R) / (L + R) is the signal
+    the teacher (and NeuroMechFly's odor taxis) steers by, so it is given directly:
+      feature 8 = clip(20  * relative, -1, 1)   # gentle steering in open corridors
+      feature 9 = clip(200 * relative, -1, 1)   # decisive side choice near walls
+    The environment's seven observations are unchanged and still passed through.
+    """
+
+    def __init__(self, observation_space: gym.spaces.Box) -> None:
+        super().__init__(observation_space, features_dim=int(observation_space.shape[0]) + 2)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        left = observations[:, ODOR_INDICES[0]]
+        right = observations[:, ODOR_INDICES[1]]
+        valid = (left > 0.0) & (right > 0.0)
+        relative = torch.where(
+            valid, (left - right) / (left + right + 1e-12), torch.zeros_like(left)
+        )
+        extra = torch.stack(
+            [torch.clamp(20.0 * relative, -1.0, 1.0), torch.clamp(200.0 * relative, -1.0, 1.0)],
+            dim=1,
+        )
+        return torch.cat([observations, extra], dim=1)
 
 
 def register_map_files(paths: Sequence[str]) -> list[str]:
@@ -87,6 +115,17 @@ class EpisodeTask:
     model_path: str | None
     gain: float
     threshold: float
+    teacher: str = "relative"
+
+
+def make_teacher(
+    name: str, gain: float, threshold: float
+) -> RelativeOdorRuleAgent | SmoothRelativeOdorAgent:
+    if name == "relative":
+        return RelativeOdorRuleAgent(gain, threshold)
+    if name == "smooth":
+        return SmoothRelativeOdorAgent(free_turn_gain=gain, odor_scale=threshold)
+    raise ValueError(f"unknown teacher: {name}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +143,7 @@ def run_labeled_episode(
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], EpisodeSummary]:
     """Roll out a teacher/student mixture; label every visited state with the teacher."""
 
-    teacher = RelativeOdorRuleAgent(task.gain, task.threshold)
+    teacher = make_teacher(task.teacher, task.gain, task.threshold)
     student = (
         SB3AgentAdapter(PPO.load(task.model_path, device="cpu")) if task.model_path else None
     )
@@ -136,10 +175,17 @@ def run_labeled_episode(
     return np.asarray(observations), np.asarray(labels), summary
 
 
-def make_student(log_odor: bool, network: Sequence[int], learning_rate: float, seed: int) -> PPO:
+def make_student(
+    log_odor: bool, network: Sequence[int], learning_rate: float, seed: int,
+    relative_odor: bool = False,
+) -> PPO:
+    if log_odor and relative_odor:
+        raise ValueError("choose at most one of --log-odor and --relative-odor")
     policy_kwargs: dict[str, object] = {"net_arch": list(network)}
     if log_odor:
         policy_kwargs["features_extractor_class"] = LogOdorExtractor
+    if relative_odor:
+        policy_kwargs["features_extractor_class"] = RelativeOdorExtractor
     env = SymmetricPPOActionWrapper(FlyMazeEnv("train_l_left"))
     return PPO(
         "MlpPolicy",
@@ -179,13 +225,15 @@ def train_dagger(args: argparse.Namespace) -> dict[str, object]:
     output.mkdir(parents=True, exist_ok=True)
     custom_ids = register_map_files(args.map_files)
     map_ids = [*custom_ids, *args.builtin_maps]
-    student = make_student(args.log_odor, args.network, args.learning_rate, args.seed)
+    student = make_student(
+        args.log_odor, args.network, args.learning_rate, args.seed, args.relative_odor
+    )
     report: dict[str, object] = {"config": vars(args), "map_ids": map_ids, "rounds": []}
     rounds: list[dict[str, object]] = report["rounds"]  # type: ignore[assignment]
 
     start = time.time()
     tasks = [
-        EpisodeTask(m, s, 1.0, None, args.gain, args.threshold)
+        EpisodeTask(m, s, 1.0, None, args.gain, args.threshold, args.teacher)
         for m in map_ids
         for s in args.demo_seeds
     ]
@@ -207,7 +255,10 @@ def train_dagger(args: argparse.Namespace) -> dict[str, object]:
     for round_index in range(1, args.rounds + 1):
         beta = args.beta_decay**round_index
         tasks = [
-            EpisodeTask(m, 1000 * round_index + s, beta, str(model_path), args.gain, args.threshold)
+            EpisodeTask(
+                m, 1000 * round_index + s, beta, str(model_path),
+                args.gain, args.threshold, args.teacher,
+            )
             for m in map_ids
             for s in range(args.dagger_seeds_per_round)
         ]
@@ -248,6 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--network", type=int, nargs="+", default=[64, 64])
     parser.add_argument("--log-odor", action="store_true")
+    parser.add_argument("--relative-odor", action="store_true",
+                        help="add the left/right odor ratio as network inputs")
+    parser.add_argument("--teacher", choices=["relative", "smooth"], default="relative",
+                        help="smooth: continuous turns, easier to imitate")
     parser.add_argument("--gain", type=float, default=20.0)
     parser.add_argument("--threshold", type=float, default=0.005)
     parser.add_argument("--workers", type=int, default=4)

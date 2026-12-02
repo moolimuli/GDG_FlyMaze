@@ -51,3 +51,24 @@ def test_parser_defaults() -> None:
     assert args.rounds == 4
     assert args.log_odor is False
     assert args.threshold == pytest.approx(0.005)
+
+
+def test_relative_odor_extractor_makes_a_faint_gap_visible() -> None:
+    from flymaze.dagger import RelativeOdorExtractor
+
+    extractor = RelativeOdorExtractor(_space())
+    observation = torch.tensor([[1.0, 1.0, 1.0, 8.27e-4, 8.14e-4, 0.5, 0.0]])
+    features = extractor(observation)
+    assert features.shape == (1, 9)
+    torch.testing.assert_close(features[:, :7], observation)
+    relative = (8.27e-4 - 8.14e-4) / (8.27e-4 + 8.14e-4)
+    assert features[0, 7].item() == pytest.approx(20 * relative, rel=1e-3)
+    assert features[0, 8].item() == pytest.approx(1.0)
+
+
+def test_relative_odor_extractor_ignores_an_antenna_reading_zero() -> None:
+    from flymaze.dagger import RelativeOdorExtractor
+
+    features = RelativeOdorExtractor(_space())(torch.tensor([[1.0, 1, 1, 0.0, 0.02, 0, 0]]))
+    assert features[0, 7].item() == 0.0
+    assert features[0, 8].item() == 0.0
