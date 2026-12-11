@@ -72,3 +72,16 @@ def test_relative_odor_extractor_ignores_an_antenna_reading_zero() -> None:
     features = RelativeOdorExtractor(_space())(torch.tensor([[1.0, 1, 1, 0.0, 0.02, 0, 0]]))
     assert features[0, 7].item() == 0.0
     assert features[0, 8].item() == 0.0
+
+
+def test_map_c_start_odor_relative_difference_is_not_squashed() -> None:
+    from flymaze.dagger import RelativeOdorExtractor
+
+    # Maps like custom_racec have start-area odors ~1e-14; with 1e-30 epsilon the
+    # relative difference must come out near 0.0174, not ~0.00045 (1e-12 would give).
+    left, right = 1.343e-14, 1.297e-14
+    expected = (left - right) / (left + right)  # ≈ 0.01742
+    obs = torch.tensor([[1.0, 1.0, 1.0, left, right, 0.0, 0.0]], dtype=torch.float32)
+    features = RelativeOdorExtractor(_space())(obs)
+    relative = features[0, 7].item() / 20.0
+    assert abs(relative - expected) < 1e-3

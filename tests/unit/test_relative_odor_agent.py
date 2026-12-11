@@ -55,3 +55,12 @@ def test_antenna_inside_a_wall_is_not_trusted() -> None:
     # Blocked, right antenna inside the wall: fall back to the obstacle rule.
     blocked = np.asarray([0.5, 0.6, 0.4, 0.02, 0.0, 0.0, 0.0], dtype=np.float32)
     assert agent.predict(blocked)[1] == 1.0
+
+
+def test_map_c_start_odor_relative_difference_is_not_squashed() -> None:
+    # Maps like custom_racec have start-area odors ~1e-14; without epsilon the
+    # relative difference must come out near 0.0174, not ~0.00045.
+    left, right = 1.343e-14, 1.297e-14
+    expected = (left - right) / (left + right)  # ≈ 0.01742
+    agent = RelativeOdorRuleAgent()
+    assert agent.relative_odor_difference(left, right) == pytest.approx(expected, abs=1e-3)

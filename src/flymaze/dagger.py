@@ -75,7 +75,7 @@ class RelativeOdorExtractor(BaseFeaturesExtractor):
         right = observations[:, ODOR_INDICES[1]]
         valid = (left > 0.0) & (right > 0.0)
         relative = torch.where(
-            valid, (left - right) / (left + right + 1e-12), torch.zeros_like(left)
+            valid, (left - right) / (left + right + 1e-30), torch.zeros_like(left)
         )
         extra = torch.stack(
             [torch.clamp(20.0 * relative, -1.0, 1.0), torch.clamp(200.0 * relative, -1.0, 1.0)],

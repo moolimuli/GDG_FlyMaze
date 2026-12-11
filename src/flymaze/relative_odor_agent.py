@@ -19,7 +19,7 @@ class RelativeOdorRuleAgent:
         self,
         relative_turn_gain: float = 20.0,
         obstacle_relative_threshold: float = 0.005,
-        epsilon: float = 1e-12,
+        epsilon: float = 0.0,
     ) -> None:
         self.relative_turn_gain = relative_turn_gain
         self.obstacle_relative_threshold = obstacle_relative_threshold
